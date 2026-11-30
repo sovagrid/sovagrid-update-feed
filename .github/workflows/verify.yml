@@ -29,6 +29,11 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+      - name: Check Python types and static diagnostics
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m mypy
+          python -m ruff check tools tests
       - name: Sign disposable metadata and check it with the independent server verifier
         env:
           SOVAGRID_BLUEPRINT_ROOT: ${{ github.workspace }}/blueprint

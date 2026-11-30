@@ -27,6 +27,45 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
+from http.client import HTTPMessage
+from typing import IO, Any, NoReturn, TypedDict, cast
+
+
+class ArchiveInspection(TypedDict):
+    format: int
+    version: str
+    archive_url: str
+    archive_sha256: str
+    archive_size: int
+    to_manifest_sha256: str
+    inspected_at: int
+
+
+class ReleasePin(TypedDict):
+    sequence: int
+    version: str
+    from_manifest_sha256: str
+    to_manifest_sha256: str
+    archive_sha256: str
+    archive_size: int
+
+
+class StableFeed(TypedDict):
+    format: int
+    channel: str
+    key_id: str
+    issued_at: int
+    expires_at: int
+    releases: list[ReleasePin]
+
+
+class FeedAudit(TypedDict):
+    key_id: str
+    public_key_sha256: str
+    issued_at: int
+    expires_at: int
+    release: ReleasePin
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -70,7 +109,8 @@ def digest(value: object) -> str:
 def version(value: object) -> tuple[int, int, int]:
     if not isinstance(value, str) or VERSION.fullmatch(value) is None:
         raise FeedError("invalid release version")
-    return tuple(int(part) for part in value.split("."))
+    major, minor, patch = (int(part) for part in value.split("."))
+    return major, minor, patch
 
 
 def archive_url(release_version: str) -> str:
@@ -94,7 +134,7 @@ def _safe_url(url: str, *, redirected: bool = False) -> None:
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
     max_redirections = 3
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str) -> urllib.request.Request | None:
         _safe_url(newurl, redirected=True)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -113,7 +153,7 @@ def download_published_asset(release_version: str) -> bytes:
             _safe_url(response.geturl(), redirected=True)
             if response.status != 200 or response.headers.get("Content-Encoding", "identity") != "identity":
                 raise FeedError("invalid release response")
-            raw = response.read(MAX_ARCHIVE + 1)
+            raw = cast(IO[bytes], response).read(MAX_ARCHIVE + 1)
     except (OSError, ValueError) as exc:
         raise FeedError("published release download failed") from exc
     if not 0 < len(raw) <= MAX_ARCHIVE:
@@ -121,14 +161,14 @@ def download_published_asset(release_version: str) -> bytes:
     return raw
 
 
-def inspect_archive(release_version: str, raw: bytes, inspected_at: int | None = None) -> dict:
+def inspect_archive(release_version: str, raw: bytes, inspected_at: int | None = None) -> ArchiveInspection:
     url = archive_url(release_version)
     if not 0 < len(raw) <= MAX_ARCHIVE:
         raise FeedError("published archive is empty or too large")
     try:
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
             manifest_member = None
-            seen = set()
+            seen: set[str] = set()
             directories = set()
             expanded = 0
             file_hashes = {}
@@ -199,8 +239,8 @@ def inspect_archive(release_version: str, raw: bytes, inspected_at: int | None =
             "inspected_at": int(time.time()) if inspected_at is None else inspected_at}
 
 
-def _json(raw: bytes) -> dict:
-    def unique(pairs):
+def _json(raw: bytes) -> dict[str, Any]:
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result = {}
         for key, value in pairs:
             if key in result:
@@ -216,7 +256,7 @@ def _json(raw: bytes) -> dict:
     return result
 
 
-def _encoded(value: dict) -> bytes:
+def _encoded(value: Mapping[str, object]) -> bytes:
     raw = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     if len(raw) > MAX_FEED:
         raise FeedError("feed exceeds 32 KiB")
@@ -286,7 +326,7 @@ def verify(raw: bytes, signature: bytes, der: bytes) -> None:
                  "-in", str(root / "feed.json"))
 
 
-def validate_feed(raw: bytes, key_id: str) -> dict:
+def validate_feed(raw: bytes, key_id: str) -> StableFeed:
     data = _json(raw)
     if (set(data) != {"format", "channel", "key_id", "issued_at", "expires_at", "releases"} or
             type(data["format"]) is not int or data["format"] != 1 or
@@ -312,16 +352,17 @@ def validate_feed(raw: bytes, key_id: str) -> dict:
             raise FeedError("invalid previous release chain")
         seen_sources.add(source)
         prior_sequence, prior_version, prior_target = release["sequence"], current_version, target
-    return data
+    return cast(StableFeed, data)
 
 
 def read_previous(feed_path: Path | None, signature_path: Path | None,
-                  der: bytes, key_id: str) -> dict | None:
+                  der: bytes, key_id: str) -> StableFeed | None:
     if (feed_path is None) != (signature_path is None):
         raise FeedError("previous feed and signature must be supplied together")
     if feed_path is None:
         return None
     raw = _read_bounded(feed_path, MAX_FEED)
+    assert signature_path is not None
     signature = _read_bounded(signature_path, 64)
     verify(raw, signature, der)
     return validate_feed(raw, key_id)
@@ -337,7 +378,7 @@ def _write_pair(directory: Path, raw: bytes, signature: bytes) -> None:
     (directory / "stable.json.sig").write_bytes(signature)
 
 
-def _issued(previous: dict | None, lifetime_days: int, issued_at: int | None) -> tuple[int, int]:
+def _issued(previous: StableFeed | None, lifetime_days: int, issued_at: int | None) -> tuple[int, int]:
     if not 1 <= lifetime_days <= 30:
         raise FeedError("feed lifetime must be 1–30 days")
     now = int(time.time()) if issued_at is None else issued_at
@@ -346,11 +387,11 @@ def _issued(previous: dict | None, lifetime_days: int, issued_at: int | None) ->
     return now, now + lifetime_days * 86400
 
 
-def publish(inspection: dict, expected_archive_sha256: str, from_manifest_sha256: str,
+def publish(inspection: object, expected_archive_sha256: str, from_manifest_sha256: str,
             key_id: str, key: Path, expected_public_key_sha256: str, sequence: int,
             output_dir: Path, previous_feed: Path | None = None,
             previous_signature: Path | None = None, lifetime_days: int = 7,
-            issued_at: int | None = None) -> dict:
+            issued_at: int | None = None) -> StableFeed:
     if not isinstance(key_id, str) or KEY_ID.fullmatch(key_id) is None:
         raise FeedError("invalid key ID")
     der = public_key(key, expected_public_key_sha256)
@@ -362,6 +403,7 @@ def publish(inspection: dict, expected_archive_sha256: str, from_manifest_sha256
             type(inspection["inspected_at"]) is not int or
             inspection["archive_url"] != archive_url(inspection["version"])):
         raise FeedError("invalid inspection document")
+    inspection = cast(ArchiveInspection, inspection)
     expected = digest(expected_archive_sha256)
     if inspection["archive_sha256"] != expected:
         raise FeedError("reviewed archive pin differs from inspection")
@@ -379,12 +421,12 @@ def publish(inspection: dict, expected_archive_sha256: str, from_manifest_sha256
         if (sequence <= last["sequence"] or version(inspection["version"]) <= version(last["version"]) or
                 source != last["to_manifest_sha256"]):
             raise FeedError("release does not extend the signed chain")
-    release = {"sequence": sequence, "version": inspection["version"],
+    release: ReleasePin = {"sequence": sequence, "version": inspection["version"],
                "from_manifest_sha256": source, "to_manifest_sha256": target,
                "archive_sha256": expected, "archive_size": inspection["archive_size"]}
     releases.append(release)
     issued, expires = _issued(previous, lifetime_days, issued_at)
-    value = {"format": 1, "channel": "stable", "key_id": key_id,
+    value: StableFeed = {"format": 1, "channel": "stable", "key_id": key_id,
              "issued_at": issued, "expires_at": expires, "releases": releases}
     raw = _encoded(value)
     validate_feed(raw, key_id)
@@ -396,12 +438,12 @@ def publish(inspection: dict, expected_archive_sha256: str, from_manifest_sha256
 
 def renew(key_id: str, key: Path, expected_public_key_sha256: str, previous_feed: Path,
           previous_signature: Path, output_dir: Path, lifetime_days: int = 7,
-          issued_at: int | None = None) -> dict:
+          issued_at: int | None = None) -> StableFeed:
     der = public_key(key, expected_public_key_sha256)
     previous = read_previous(previous_feed, previous_signature, der, key_id)
     assert previous is not None
     issued, expires = _issued(previous, lifetime_days, issued_at)
-    value = {**previous, "issued_at": issued, "expires_at": expires}
+    value: StableFeed = {**previous, "issued_at": issued, "expires_at": expires}
     raw = _encoded(value)
     signature = sign(raw, key)
     verify(raw, signature, der)
@@ -412,7 +454,7 @@ def renew(key_id: str, key: Path, expected_public_key_sha256: str, previous_feed
 def audit(feed_path: Path, signature_path: Path, public_key_der_path: Path,
           expected_public_key_sha256: str, key_id: str,
           expected_archive_sha256: str, expected_from_manifest_sha256: str,
-          expected_version: str, now: int | None = None) -> dict:
+          expected_version: str, now: int | None = None) -> FeedAudit:
     """Independently review a prepared pair with public material only.
 
     The latest signed release is compared with separately reviewed values and
@@ -429,6 +471,7 @@ def audit(feed_path: Path, signature_path: Path, public_key_der_path: Path,
             hashlib.sha256(der).hexdigest() != expected_public_key_sha256):
         raise FeedError("public key differs from reviewed fingerprint")
     raw = _read_bounded(feed_path, MAX_FEED)
+    assert signature_path is not None
     signature = _read_bounded(signature_path, 64)
     verify(raw, signature, der)
     value = validate_feed(raw, key_id)
@@ -451,7 +494,7 @@ def audit(feed_path: Path, signature_path: Path, public_key_der_path: Path,
 
 
 class RefuseFeedRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str) -> NoReturn:
         raise FeedError("published feed redirected")
 
 
@@ -473,7 +516,7 @@ def fetch_published_feed(url: str, limit: int) -> bytes:
             if (response.status != 200 or response.geturl() != url or
                     response.headers.get("Content-Encoding", "identity") != "identity"):
                 raise FeedError("invalid published feed response")
-            raw = response.read(limit + 1)
+            raw = cast(IO[bytes], response).read(limit + 1)
     except (OSError, ValueError) as exc:
         raise FeedError("published feed download failed") from exc
     if not raw or len(raw) > limit:
@@ -484,7 +527,7 @@ def fetch_published_feed(url: str, limit: int) -> bytes:
 def audit_published(feed_path: Path, signature_path: Path, public_key_der_path: Path,
                     expected_public_key_sha256: str, key_id: str,
                     expected_archive_sha256: str, expected_from_manifest_sha256: str,
-                    expected_version: str) -> dict:
+                    expected_version: str) -> FeedAudit:
     """Check that the approved local signed pair is exactly what servers fetch."""
     reviewed = audit(feed_path, signature_path, public_key_der_path,
                      expected_public_key_sha256, key_id, expected_archive_sha256,
@@ -531,11 +574,11 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "inspect":
-            result = inspect_archive(args.version, download_published_asset(args.version))
+            inspected = inspect_archive(args.version, download_published_asset(args.version))
             if args.output.exists() or args.output.is_symlink():
                 raise FeedError("inspection output already exists")
-            args.output.write_bytes(_encoded(result))
-            print(json.dumps(result, sort_keys=True))
+            args.output.write_bytes(_encoded(inspected))
+            print(json.dumps(inspected, sort_keys=True))
         elif args.command == "publish":
             result = publish(_json(_read_bounded(args.inspection, MAX_FEED)), args.expected_archive_sha256,
                              args.from_manifest_sha256, args.key_id, args.private_key,
@@ -552,11 +595,11 @@ def main(argv: list[str]) -> int:
             print("Prepared signed feed renewal at UTC epoch", result["issued_at"])
         else:
             audit_command = audit if args.command == "audit" else audit_published
-            result = audit_command(args.feed, args.signature, args.public_key_der,
+            audit_result = audit_command(args.feed, args.signature, args.public_key_der,
                                    args.expected_public_key_sha256, args.key_id,
                                    args.expected_archive_sha256, args.expected_from_manifest_sha256,
                                    args.expected_version)
-            print(json.dumps(result, sort_keys=True))
+            print(json.dumps(audit_result, sort_keys=True))
     except (FeedError, OSError) as exc:
         print("SOVAGRID_FEED_REFUSE:" + str(exc), file=sys.stderr)
         return 40
