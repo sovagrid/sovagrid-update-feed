@@ -77,4 +77,6 @@ python3 -m ruff check tools tests
 
 ## License and authorship
 
-SovaGrid — Copyright (C) 2026 Jigokuraku01. Original material is licensed under [AGPL-3.0-only](LICENSE) with the author attribution term in [ATTRIBUTION.md](ATTRIBUTION.md). Preserve [NOTICE](NOTICE) when redistributing.
+SovaGrid — Copyright (C) 2026 Jigokuraku01. Original material is licensed under [MIT](LICENSE). Preserve its copyright and permission notices when redistributing. [ATTRIBUTION.md](ATTRIBUTION.md) records authorship without additional license terms.
+
+The feed tool uses Python's standard library and an external OpenSSL executable. This repository does not vendor third-party source. Python, OpenSSL, development tools and CI actions retain their own licenses; the MIT license here covers the original SovaGrid material.
